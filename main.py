@@ -1,203 +1,233 @@
-"""Set Cover Blitz: exact minimum set cover, solved as fast as possible.
+"""Set Cover Blitz entry: fewest subsets that cover everything, fast.
 
-Method, per instance:
-  * elements are renumbered so the ones held by small, few subsets come
-    first; subsets become 40-bit masks, empty and duplicate subsets are
-    dropped, and an element in no subset answers -1 at once;
-  * a lower bound is the better of a largest-subsets size bound and a
-    greedy packing bound (elements no two of which share a subset);
-  * a greedy cover (most new elements first, ties towards subsets
-    holding rare elements) gives an upper bound;
-  * an exact decision search (can k subsets cover?) then runs for
-    k = upper bound - 1, upper bound - 2, ... down to the lower bound.
-    It branches on the first uncovered element -- by the renumbering,
-    a hard one to cover -- trying its subsets by decreasing gain, and
-    prunes with the packing bound on the uncovered elements and with
-    the largest subset size. The first k that fails proves k + 1 is
-    the minimum; if every k down to the lower bound works, that bound
-    is the minimum.
+Approach for one instance (universe size U, up to 64 subsets):
+  * Count how many subsets hold each element and how big those subsets
+    are. An element held by nobody makes the answer -1; a subset that
+    already holds everything makes it 1.
+  * Renumber the elements hardest-first (held by few, small subsets),
+    then turn every subset into a bit mask over the new numbering.
+    Duplicate and empty masks are dropped.
+  * Two cheap lower bounds: the largest subsets must together reach U
+    elements, and a packing of elements that pairwise share no subset
+    needs one distinct subset per packed element.
+  * A greedy pass (biggest fresh gain first, rarity of the elements it
+    covers breaking ties) gives an upper bound.
+  * Between the bounds, an exact decision search asks whether k
+    subsets can cover, starting just under the greedy count and
+    stepping down. It branches on the lowest uncovered bit -- a hard
+    element, thanks to the renumbering -- tries that element's subsets
+    by decreasing fresh gain, skips candidates dominated by one
+    already tried, prunes with the packing bound and the largest
+    subset size, and memoises uncovered masks that already failed
+    with at least as many picks left. The first k that fails proves
+    k + 1 minimal; if every k down to the lower bound succeeds, the
+    bound itself is the answer.
 """
 import os
 import sys
 
 
-def solve(U, lists):
-    """lists: the subsets as lists of elements. Returns the minimum
-    number of subsets covering 0..U-1, or -1 if impossible."""
-    deg = [0] * U
-    szsum = [0] * U
-    for lst in lists:
-        z = len(lst)
-        if z == U:
+def minimum_cover(universe, groups):
+    """groups: subsets as element lists. Returns the size of the
+    smallest subfamily covering 0..universe-1, or -1 if none does."""
+    holders = [0] * universe
+    holder_sizes = [0] * universe
+    for group in groups:
+        width = len(group)
+        if width == universe:
             return 1
-        for e in lst:
-            deg[e] += 1
-            szsum[e] += z
-    if 0 in deg:
+        for element in group:
+            holders[element] += 1
+            holder_sizes[element] += width
+    if 0 in holders:
         return -1
 
-    # Renumber: element 0 is the hardest to cover (held by few, small
-    # subsets), so the lowest set bit of any uncovered mask is a good
-    # branching element and packing scans go in a good order.
-    order = sorted(range(U), key=lambda e: (szsum[e], deg[e]))
-    newbit = [0] * U
-    inv_deg = [0.0] * U
-    for new, old in enumerate(order):
-        newbit[old] = 1 << new
-        inv_deg[new] = 1.0 / deg[old]
+    # Hardest element gets bit 0, so the lowest set bit of any
+    # uncovered mask is always a good branching choice.
+    ranking = sorted(range(universe),
+                     key=lambda e: (holder_sizes[e], holders[e]))
+    bit_of = [0] * universe
+    rarity = [0.0] * universe
+    for position, element in enumerate(ranking):
+        bit_of[element] = 1 << position
+        rarity[position] = 1.0 / holders[element]
 
-    full = (1 << U) - 1
-    seen = set()
-    subs = []
-    sizes = []
-    for lst in lists:
+    everything = (1 << universe) - 1
+    masks = []
+    widths = []
+    seen_masks = set()
+    for group in groups:
         mask = 0
-        for e in lst:
-            mask |= newbit[e]
-        if mask and mask not in seen:
-            seen.add(mask)
-            subs.append(mask)
-            sizes.append(len(lst))
+        for element in group:
+            mask |= bit_of[element]
+        if mask and mask not in seen_masks:
+            seen_masks.add(mask)
+            masks.append(mask)
+            widths.append(len(group))
 
-    elem_subs = [[] for _ in range(U)]
-    neigh = [0] * U
-    for s in subs:
-        x = s
-        while x:
-            b = x & -x
-            e = b.bit_length() - 1
-            elem_subs[e].append(s)
-            neigh[e] |= s
-            x ^= b
-    maxsz = max(sizes)
+    # For every element: which masks hold it, and the union of those
+    # masks (its neighbourhood, used by the packing bound).
+    holding = [[] for _ in range(universe)]
+    neighbourhood = [0] * universe
+    for mask in masks:
+        rest = mask
+        while rest:
+            low = rest & -rest
+            element = low.bit_length() - 1
+            holding[element].append(mask)
+            neighbourhood[element] |= mask
+            rest ^= low
+    widest = max(widths)
+    # Widest holders first: the decision search then meets its most
+    # promising candidates early, before the gain sort even runs.
+    for element in range(universe):
+        holding[element].sort(key=int.bit_count, reverse=True)
 
-    # Lower bound: largest subsets must add up to U; packed elements
-    # (pairwise sharing no subset) each need a subset of their own.
-    sizes.sort(reverse=True)
-    acc = 0
-    lb = 0
-    for z in sizes:
-        acc += z
-        lb += 1
-        if acc >= U:
+    # Lower bound, part one: biggest subsets first until their widths
+    # add up to the universe.
+    widths.sort(reverse=True)
+    covered = 0
+    lower = 0
+    for width in widths:
+        covered += width
+        lower += 1
+        if covered >= universe:
             break
-    rem = full
-    c = 0
-    while rem:
-        e = (rem & -rem).bit_length() - 1
-        c += 1
-        rem &= ~neigh[e]
-    if c > lb:
-        lb = c
+    # Lower bound, part two: greedily pack elements that share no
+    # subset; each packed element forces a separate pick.
+    leftover = everything
+    packed = 0
+    while leftover:
+        element = (leftover & -leftover).bit_length() - 1
+        packed += 1
+        leftover &= ~neighbourhood[element]
+    if packed > lower:
+        lower = packed
 
-    # Upper bound: greedy cover, ties towards rare elements.
-    rarity = []
-    for s in subs:
-        t = 0.0
-        x = s
-        while x:
-            b = x & -x
-            t += inv_deg[b.bit_length() - 1]
-            x ^= b
-        rarity.append(t)
-    unc = full
-    ub = 0
-    while unc:
-        best = 0
-        best_gain = -1
-        best_rarity = -1.0
-        for i, s in enumerate(subs):
-            g = (s & unc).bit_count()
-            if g > best_gain or (g == best_gain and rarity[i] > best_rarity):
-                best_gain = g
-                best_rarity = rarity[i]
-                best = s
-        ub += 1
-        unc &= ~best
-    if lb >= ub:
-        return ub
+    # Greedy upper bound. Score a mask by fresh gain, then by how
+    # rare the elements it holds are.
+    mask_rarity = []
+    for mask in masks:
+        score = 0.0
+        rest = mask
+        while rest:
+            low = rest & -rest
+            score += rarity[low.bit_length() - 1]
+            rest ^= low
+        mask_rarity.append(score)
+    uncovered = everything
+    upper = 0
+    while uncovered:
+        chosen = 0
+        chosen_gain = -1
+        chosen_score = -1.0
+        for index, mask in enumerate(masks):
+            gain = (mask & uncovered).bit_count()
+            if gain > chosen_gain or (
+                    gain == chosen_gain
+                    and mask_rarity[index] > chosen_score):
+                chosen_gain = gain
+                chosen_score = mask_rarity[index]
+                chosen = mask
+        upper += 1
+        uncovered &= ~chosen
+    if lower >= upper:
+        return upper
 
-    def dfs(unc, k, neigh=neigh, elem_subs=elem_subs, maxsz=maxsz):
-        if not unc:
+    failed_with = {}
+
+    def can_cover(uncovered, picks):
+        if not uncovered:
             return True
-        if k == 0:
+        if picks == 0:
             return False
-        if unc.bit_count() > k * maxsz:
+        if uncovered.bit_count() > picks * widest:
             return False
-        e = (unc & -unc).bit_length() - 1
-        if k == 1:
-            for s in elem_subs[e]:
-                if s & unc == unc:
+        known = failed_with.get(uncovered)
+        if known is not None and known >= picks:
+            return False
+        element = (uncovered & -uncovered).bit_length() - 1
+        if picks == 1:
+            for mask in holding[element]:
+                if mask & uncovered == uncovered:
                     return True
+            failed_with[uncovered] = 1
             return False
-        # Packing bound on the uncovered elements.
-        rem = unc
-        c = 0
-        while rem:
-            ee = (rem & -rem).bit_length() - 1
-            c += 1
-            if c > k:
+        # Packing bound on what is still uncovered.
+        leftover = uncovered
+        packed = 0
+        while leftover:
+            other = (leftover & -leftover).bit_length() - 1
+            packed += 1
+            if packed > picks:
+                failed_with[uncovered] = picks
                 return False
-            rem &= ~neigh[ee]
-        cands = [s & unc for s in elem_subs[e]]
-        cands.sort(key=int.bit_count, reverse=True)
+            leftover &= ~neighbourhood[other]
+        # Distinct fresh gains only: two holders covering the same
+        # uncovered elements are the same move, tried once.
+        gains = list({mask & uncovered for mask in holding[element]})
+        gains.sort(key=int.bit_count, reverse=True)
         tried = []
-        for g in cands:
-            for h in tried:
-                if not g & ~h:
+        for gain in gains:
+            dominated = False
+            for earlier in tried:
+                if not gain & ~earlier:
+                    dominated = True
                     break
-            else:
-                tried.append(g)
-                if dfs(unc ^ g, k - 1):
-                    return True
+            if dominated:
+                continue
+            tried.append(gain)
+            if can_cover(uncovered ^ gain, picks - 1):
+                return True
+        failed_with[uncovered] = picks
         return False
 
-    k = ub - 1
-    while k >= lb:
-        if dfs(full, k):
-            k -= 1
+    picks = upper - 1
+    while picks >= lower:
+        if can_cover(everything, picks):
+            picks -= 1
         else:
-            return k + 1
-    return lb
+            return picks + 1
+    return lower
 
 
-def run(data):
-    nums = list(map(int, data.split()))
-    if not nums:
+def parse_and_solve(payload):
+    numbers = list(map(int, payload.split()))
+    if not numbers:
         return b""
-    out = []
-    i = 1
-    for _ in range(nums[0]):
-        U = nums[i]
-        M = nums[i + 1]
-        i += 2
-        lists = []
-        for _ in range(M):
-            k = nums[i]
-            i += 1
-            lists.append(nums[i:i + k])
-            i += k
-        out.append(str(solve(U, lists)))
-    return ("\n".join(out) + "\n").encode()
+    answers = []
+    cursor = 1
+    for _ in range(numbers[0]):
+        universe = numbers[cursor]
+        count = numbers[cursor + 1]
+        cursor += 2
+        groups = []
+        for _ in range(count):
+            width = numbers[cursor]
+            cursor += 1
+            groups.append(numbers[cursor:cursor + width])
+            cursor += width
+        answers.append(str(minimum_cover(universe, groups)))
+    return (chr(10).join(answers) + chr(10)).encode()
 
 
-def main():
+def entrypoint():
     try:
         names = os.listdir("/input")
     except OSError:
         names = []
     if names:
         name = names[0]
-        with open("/input/" + name, "rb") as fh:
-            data = fh.read()
-        result = run(data)
+        with open("/input/" + name, "rb") as handle:
+            payload = handle.read()
+        result = parse_and_solve(payload)
         os.makedirs("/output", exist_ok=True)
         stem = name[:-3] if name.endswith(".in") else name
-        with open("/output/" + stem + ".out", "wb") as fh:
-            fh.write(result)
+        with open("/output/" + stem + ".out", "wb") as handle:
+            handle.write(result)
     else:
-        sys.stdout.buffer.write(run(sys.stdin.buffer.read()))
+        sys.stdout.buffer.write(parse_and_solve(sys.stdin.buffer.read()))
 
 
 if __name__ == "__main__":
-    main()
+    entrypoint()
