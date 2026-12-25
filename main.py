@@ -12,26 +12,35 @@ Approach for one instance (universe size U, up to 64 subsets):
   * Three cheap lower bounds: the largest subsets must together reach
     U elements; a packing of elements that pairwise share no subset
     needs one distinct subset per packed element; and a weighted
-    bound giving each element weight 1/(largest subset holding it),
-    so every subset's weights sum to at most 1 and the total weight
-    bounds the number of picks.
-  * A beam search gives the upper bound: branch on the hardest
-    uncovered element's holders, keep the 48 states with the fewest
-    elements left (hardest elements left breaking ties at the cut),
-    and count the levels until some state is fully covered. Unlike a
-    plain greedy cover this almost always lands on the optimum, so
-    the exact search below rarely has to find a cover, only to prove
-    that one fewer subset cannot work.
-  * Between the bounds, an exact decision search asks whether k
-    subsets can cover, starting just under the beam count and
-    stepping down. It branches on the lowest uncovered bit -- a hard
-    element, thanks to the renumbering -- tries that element's
-    subsets by decreasing fresh gain, skips candidates dominated by
-    one already tried, prunes with the packing bound and with the
-    total width of the k largest subsets, and memoises uncovered
-    masks that already failed with at least as many picks left. The
-    first k that fails proves k + 1 minimal; if every k down to the
-    lower bound succeeds, the bound itself is the answer.
+    (invmax) bound giving each element weight 1/(largest subset
+    holding it), so every subset's weights sum to at most 1 and the
+    total weight bounds the number of picks. The invmax weights are
+    kept in exact integer arithmetic, scaled by lcm(1..40) (the
+    kit caps U at 40, with at most 64 subsets), so no float
+    rounding can ever push the bound above the true optimum.
+  * A beam search gives the incumbent upper bound: branch on the
+    hardest uncovered element's holders, keep the 48 states with
+    the smallest popcount (fewest elements left), breaking ties at
+    the cut in favour of states that still hold the fewest of the
+    16 rarest, lowest-numbered bits, and count the levels until
+    some state is fully covered. Unlike a plain greedy cover this
+    almost always lands on the optimum, so the exact search below
+    rarely has to find a cover, only to prove that one fewer
+    subset cannot work.
+  * Between the bounds, an exact decision DFS asks whether k
+    subsets can cover, starting at upper bound minus one and
+    stepping down. It branches on the lowest uncovered bit -- a
+    hard element, thanks to the renumbering -- tries that
+    element's subsets by decreasing fresh gain, skips candidates
+    dominated by one already tried, prunes with the packing bound
+    and with the total width of the k largest subsets, and
+    memoises uncovered masks that already failed with at least as
+    many picks left. The first k that fails proves k + 1 minimal;
+    if every k down to the lower bound succeeds, the bound itself
+    is the answer.
+  * File IO: the first file under /input is solved and the answers
+    are written to the matching name under /output; with no input
+    file present the same parser runs stdin to stdout instead.
 """
 import os
 import sys
@@ -131,7 +140,11 @@ def minimum_cover(universe, groups):
     if weighted > lower:
         lower = weighted
 
-    # Beam upper bound.
+    # Beam upper bound. The low 16 bits are the hardest elements
+    # (renumbering put them first), so at the 48-state cut a state
+    # that has already cleared more of those rare bits is preferred
+    # over an equal-popcount state still holding them: rare elements
+    # have the fewest holders, hence the least freedom later.
     rare = (1 << 16) - 1
     states = {everything}
     upper = 0
