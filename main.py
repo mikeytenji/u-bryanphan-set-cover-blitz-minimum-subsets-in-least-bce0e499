@@ -6,25 +6,40 @@ Approach for one instance (universe size U, up to 64 subsets):
     already holds everything makes it 1.
   * Renumber the elements hardest-first (held by few, small subsets),
     then turn every subset into a bit mask over the new numbering.
-    Duplicate and empty masks are dropped.
-  * Two cheap lower bounds: the largest subsets must together reach U
-    elements, and a packing of elements that pairwise share no subset
-    needs one distinct subset per packed element.
-  * A greedy pass (biggest fresh gain first, rarity of the elements it
-    covers breaking ties) gives an upper bound.
+    Duplicate and empty masks are dropped. For every element we keep
+    the masks holding it (widest first), their complements, and the
+    union of those masks (its neighbourhood).
+  * Three cheap lower bounds: the largest subsets must together reach
+    U elements; a packing of elements that pairwise share no subset
+    needs one distinct subset per packed element; and a weighted
+    bound giving each element weight 1/(largest subset holding it),
+    so every subset's weights sum to at most 1 and the total weight
+    bounds the number of picks.
+  * A beam search gives the upper bound: branch on the hardest
+    uncovered element's holders, keep the 48 states with the fewest
+    elements left (hardest elements left breaking ties at the cut),
+    and count the levels until some state is fully covered. Unlike a
+    plain greedy cover this almost always lands on the optimum, so
+    the exact search below rarely has to find a cover, only to prove
+    that one fewer subset cannot work.
   * Between the bounds, an exact decision search asks whether k
-    subsets can cover, starting just under the greedy count and
+    subsets can cover, starting just under the beam count and
     stepping down. It branches on the lowest uncovered bit -- a hard
-    element, thanks to the renumbering -- tries that element's subsets
-    by decreasing fresh gain, skips candidates dominated by one
-    already tried, prunes with the packing bound and the largest
-    subset size, and memoises uncovered masks that already failed
-    with at least as many picks left. The first k that fails proves
-    k + 1 minimal; if every k down to the lower bound succeeds, the
-    bound itself is the answer.
+    element, thanks to the renumbering -- tries that element's
+    subsets by decreasing fresh gain, skips candidates dominated by
+    one already tried, prunes with the packing bound and with the
+    total width of the k largest subsets, and memoises uncovered
+    masks that already failed with at least as many picks left. The
+    first k that fails proves k + 1 minimal; if every k down to the
+    lower bound succeeds, the bound itself is the answer.
 """
 import os
 import sys
+from math import lcm
+
+# Exact integer weights for the weighted bound: _INV[d] / _LCM = 1/d.
+_LCM = lcm(*range(1, 41))
+_INV = [0] + [_LCM // d for d in range(1, 41)]
 
 
 def minimum_cover(universe, groups):
@@ -44,44 +59,48 @@ def minimum_cover(universe, groups):
 
     # Hardest element gets bit 0, so the lowest set bit of any
     # uncovered mask is always a good branching choice.
-    ranking = sorted(range(universe),
-                     key=lambda e: (holder_sizes[e], holders[e]))
+    ranking = [element for _, _, element in sorted(
+        zip(holder_sizes, holders, range(universe)))]
     bit_of = [0] * universe
-    rarity = [0.0] * universe
     for position, element in enumerate(ranking):
         bit_of[element] = 1 << position
-        rarity[position] = 1.0 / holders[element]
 
     everything = (1 << universe) - 1
     masks = []
     widths = []
     seen_masks = set()
+    bit_get = bit_of.__getitem__
     for group in groups:
-        mask = 0
-        for element in group:
-            mask |= bit_of[element]
+        mask = sum(map(bit_get, group))
         if mask and mask not in seen_masks:
             seen_masks.add(mask)
             masks.append(mask)
             widths.append(len(group))
 
-    # For every element: which masks hold it, and the union of those
+    # For every element: which masks hold it, their complements (for
+    # removing a chosen subset from a state), and the union of those
     # masks (its neighbourhood, used by the packing bound).
     holding = [[] for _ in range(universe)]
+    holding_rest = [[] for _ in range(universe)]
     neighbourhood = [0] * universe
     for mask in masks:
         rest = mask
+        complement = everything ^ mask
         while rest:
             low = rest & -rest
             element = low.bit_length() - 1
             holding[element].append(mask)
+            holding_rest[element].append(complement)
             neighbourhood[element] |= mask
             rest ^= low
-    widest = max(widths)
+    neighbourhood_rest = [everything ^ hood for hood in neighbourhood]
     # Widest holders first: the decision search then meets its most
     # promising candidates early, before the gain sort even runs.
     for element in range(universe):
-        holding[element].sort(key=int.bit_count, reverse=True)
+        pairs = sorted(zip(holding[element], holding_rest[element]),
+                       key=lambda pair: pair[0].bit_count(), reverse=True)
+        holding[element] = [pair[0] for pair in pairs]
+        holding_rest[element] = [pair[1] for pair in pairs]
 
     # Lower bound, part one: biggest subsets first until their widths
     # add up to the universe.
@@ -100,40 +119,54 @@ def minimum_cover(universe, groups):
     while leftover:
         element = (leftover & -leftover).bit_length() - 1
         packed += 1
-        leftover &= ~neighbourhood[element]
+        leftover &= neighbourhood_rest[element]
     if packed > lower:
         lower = packed
+    # Lower bound, part three: the weighted bound described above,
+    # in exact integer arithmetic.
+    weight_total = 0
+    for element in range(universe):
+        weight_total += _INV[holding[element][0].bit_count()]
+    weighted = -(-weight_total // _LCM)
+    if weighted > lower:
+        lower = weighted
 
-    # Greedy upper bound. Score a mask by fresh gain, then by how
-    # rare the elements it holds are.
-    mask_rarity = []
-    for mask in masks:
-        score = 0.0
-        rest = mask
-        while rest:
-            low = rest & -rest
-            score += rarity[low.bit_length() - 1]
-            rest ^= low
-        mask_rarity.append(score)
-    uncovered = everything
+    # Beam upper bound.
+    rare = (1 << 16) - 1
+    states = {everything}
     upper = 0
-    while uncovered:
-        chosen = 0
-        chosen_gain = -1
-        chosen_score = -1.0
-        for index, mask in enumerate(masks):
-            gain = (mask & uncovered).bit_count()
-            if gain > chosen_gain or (
-                    gain == chosen_gain
-                    and mask_rarity[index] > chosen_score):
-                chosen_gain = gain
-                chosen_score = mask_rarity[index]
-                chosen = mask
+    while True:
+        nxt = set()
+        for state in states:
+            element = (state & -state).bit_length() - 1
+            for complement in holding_rest[element]:
+                nxt.add(state & complement)
         upper += 1
-        uncovered &= ~chosen
+        if 0 in nxt:
+            break
+        if len(nxt) > 48:
+            buckets = [[] for _ in range(universe + 1)]
+            for state in nxt:
+                buckets[state.bit_count()].append(state)
+            kept = []
+            for bucket in buckets:
+                if len(kept) + len(bucket) <= 48:
+                    kept.extend(bucket)
+                else:
+                    bucket.sort(
+                        key=lambda state: (state & rare).bit_count())
+                    kept.extend(bucket[:48 - len(kept)])
+                    break
+            nxt = set(kept)
+        states = nxt
     if lower >= upper:
         return upper
 
+    # Total width of the k largest subsets, for pruning: k picks can
+    # cover at most that many elements.
+    width_prefix = [0]
+    for width in widths:
+        width_prefix.append(width_prefix[-1] + width)
     failed_with = {}
 
     def can_cover(uncovered, picks):
@@ -141,7 +174,7 @@ def minimum_cover(universe, groups):
             return True
         if picks == 0:
             return False
-        if uncovered.bit_count() > picks * widest:
+        if uncovered.bit_count() > width_prefix[picks]:
             return False
         known = failed_with.get(uncovered)
         if known is not None and known >= picks:
@@ -162,7 +195,7 @@ def minimum_cover(universe, groups):
             if packed > picks:
                 failed_with[uncovered] = picks
                 return False
-            leftover &= ~neighbourhood[other]
+            leftover &= neighbourhood_rest[other]
         # Distinct fresh gains only: two holders covering the same
         # uncovered elements are the same move, tried once.
         gains = list({mask & uncovered for mask in holding[element]})
